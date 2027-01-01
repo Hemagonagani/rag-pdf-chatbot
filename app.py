@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 from pathlib import Path
@@ -6,7 +7,8 @@ import streamlit as st
 from dotenv import load_dotenv
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
@@ -17,15 +19,21 @@ FAISS_INDEX_DIR = Path("faiss_index")
 EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_CHAT_MODEL = "gemini-3.5-flash-lite"
 
-SYSTEM_PROMPT = """You are a helpful assistant that answers questions strictly based on the provided PDF document context.
+SYSTEM_PROMPT = """You are a helpful assistant that answers questions strictly based on the provided document context.
 
 Rules:
 - Answer using only facts present in the context below.
+- Use the chat history to understand follow-up questions.
 - If the answer is not in the context, say clearly: "I couldn't find the answer in the uploaded documents."
-- Cite the source filename and page number when possible.
+- Cite the source filename and page/section number when possible.
 - Keep answers clear, concise, and well-structured.
 
 Context:
+{context}"""
+
+SUMMARY_PROMPT = """You are a helpful assistant. Summarize the following document excerpts into 5 to 7 clear, concise bullet points highlighting the key facts, skills, metrics, or main takeaways. Do not add any outside information.
+
+Document Excerpts:
 {context}"""
 
 
@@ -46,28 +54,43 @@ def get_llm(api_key: str, model_name: str, temperature: float) -> ChatGoogleGene
     )
 
 
-def extract_documents_from_pdfs(uploaded_files) -> tuple[list[Document], list[str]]:
-    """Extract text page-by-page from uploaded PDF files into LangChain Documents."""
+def extract_documents_from_files(uploaded_files) -> tuple[list[Document], list[str]]:
+    """Extract text from uploaded PDF, TXT, and CSV files into LangChain Documents."""
     documents: list[Document] = []
     skipped_files: list[str] = []
 
     for uploaded_file in uploaded_files:
-        reader = PdfReader(uploaded_file)
-        file_has_text = False
+        filename = uploaded_file.name
+        ext = Path(filename).suffix.lower()
 
-        for page_idx, page in enumerate(reader.pages, start=1):
-            text = (page.extract_text() or "").strip()
+        if ext == ".pdf":
+            reader = PdfReader(uploaded_file)
+            file_has_text = False
+            for page_idx, page in enumerate(reader.pages, start=1):
+                text = (page.extract_text() or "").strip()
+                if text:
+                    file_has_text = True
+                    documents.append(
+                        Document(
+                            page_content=text,
+                            metadata={"source": filename, "page": page_idx},
+                        )
+                    )
+            if not file_has_text:
+                skipped_files.append(filename)
+
+        elif ext in {".txt", ".csv"}:
+            raw_bytes = uploaded_file.read()
+            text = raw_bytes.decode("utf-8", errors="replace").strip()
             if text:
-                file_has_text = True
                 documents.append(
                     Document(
                         page_content=text,
-                        metadata={"source": uploaded_file.name, "page": page_idx},
+                        metadata={"source": filename, "page": 1},
                     )
                 )
-
-        if not file_has_text:
-            skipped_files.append(uploaded_file.name)
+            else:
+                skipped_files.append(filename)
 
     return documents, skipped_files
 
@@ -93,7 +116,6 @@ def build_and_save_index(chunks: list[Document], api_key: str) -> None:
 
 def load_vector_store(api_key: str) -> FAISS:
     embeddings = get_embeddings(api_key)
-    # Safe here because faiss_index is created locally by this application.
     return FAISS.load_local(
         str(FAISS_INDEX_DIR),
         embeddings,
@@ -119,7 +141,6 @@ def format_context(docs: list[Document]) -> str:
 
 
 def extract_response_text(content) -> str:
-    """Handle both plain string and structured content-block responses."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -133,12 +154,25 @@ def extract_response_text(content) -> str:
     return str(content)
 
 
+def build_chat_history(messages: list[dict], max_turns: int = 6):
+    """Convert recent session messages to LangChain message objects."""
+    history = []
+    recent = messages[-(max_turns * 2) :]
+    for msg in recent:
+        if msg["role"] == "user":
+            history.append(HumanMessage(content=msg["content"]))
+        elif msg["role"] == "assistant":
+            history.append(AIMessage(content=msg["content"]))
+    return history
+
+
 def answer_question(
     question: str,
     api_key: str,
     model_name: str,
     top_k: int,
     temperature: float,
+    chat_history: list,
 ) -> tuple[str, list[Document]]:
     vector_store = load_vector_store(api_key)
     docs = vector_store.similarity_search(question, k=top_k)
@@ -149,6 +183,7 @@ def answer_question(
     prompt = ChatPromptTemplate.from_messages(
         [
             ("system", SYSTEM_PROMPT),
+            MessagesPlaceholder(variable_name="chat_history"),
             ("human", "{question}"),
         ]
     )
@@ -157,10 +192,45 @@ def answer_question(
     response = chain.invoke(
         {
             "context": format_context(docs),
+            "chat_history": chat_history,
             "question": question,
         }
     )
     return extract_response_text(response.content), docs
+
+
+def summarize_documents(
+    api_key: str,
+    model_name: str,
+    temperature: float,
+    max_chunks: int = 10,
+) -> str:
+    vector_store = load_vector_store(api_key)
+    docs = vector_store.similarity_search(
+        "main overview key points summary skills experience projects", k=max_chunks
+    )
+    if not docs:
+        return "No content available to summarize."
+
+    prompt = ChatPromptTemplate.from_messages([("human", SUMMARY_PROMPT)])
+    llm = get_llm(api_key, model_name=model_name, temperature=temperature)
+    chain = prompt | llm
+    response = chain.invoke({"context": format_context(docs)})
+    return extract_response_text(response.content)
+
+
+def format_chat_export(messages: list[dict]) -> str:
+    lines = ["RAG Document Q&A Chatbot - Chat Transcript", "=" * 45, ""]
+    for msg in messages:
+        role = "USER" if msg["role"] == "user" else "ASSISTANT"
+        lines.append(f"[{role}]")
+        lines.append(msg["content"])
+        if msg.get("sources"):
+            lines.append("Sources:")
+            for s in msg["sources"]:
+                lines.append(f"  - {s['source']} (Page {s['page']})")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def render_sources(sources: list[dict]) -> None:
@@ -174,13 +244,13 @@ def render_sources(sources: list[dict]) -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="RAG PDF Chatbot",
+        page_title="RAG Document Chatbot",
         page_icon="📄",
         layout="wide",
     )
 
-    st.title("📄 PDF Document Q&A Chatbot")
-    st.caption("Powered by LangChain, Google Gemini, FAISS, and Streamlit")
+    st.title("📄 Smart Document Q&A Chatbot")
+    st.caption("Powered by LangChain, Google Gemini, FAISS, and Streamlit | Supports PDF, TXT & CSV")
 
     api_key = get_api_key()
     if not api_key:
@@ -197,44 +267,41 @@ def main() -> None:
     with st.sidebar:
         st.header("Documents")
         uploaded_files = st.file_uploader(
-            "Upload one or more PDF files",
-            type=["pdf"],
+            "Upload PDF, TXT, or CSV files",
+            type=["pdf", "txt", "csv"],
             accept_multiple_files=True,
         )
 
         if st.button(
-            "Process & Index PDFs",
+            "Process & Index Files",
             type="primary",
             use_container_width=True,
             disabled=not uploaded_files,
         ):
-            with st.spinner("Reading PDFs and building FAISS index..."):
+            with st.spinner("Reading files and building FAISS index..."):
                 try:
-                    documents, skipped_files = extract_documents_from_pdfs(uploaded_files)
+                    documents, skipped_files = extract_documents_from_files(uploaded_files)
                     if not documents:
-                        st.warning(
-                            "No extractable text was found in the uploaded PDF(s). "
-                            "Scanned image-only PDFs require OCR before indexing."
-                        )
+                        st.warning("No extractable text was found in the uploaded file(s).")
                     else:
                         chunks = split_documents(documents)
                         build_and_save_index(chunks, api_key)
                         st.session_state.messages = []
                         st.success(
-                            f"Indexed {len(chunks)} chunks from {len(documents)} page(s)."
+                            f"Indexed {len(chunks)} chunks from {len(documents)} page(s)/file(s)."
                         )
                         if skipped_files:
                             st.warning(
-                                "Skipped PDFs with no extractable text: "
+                                "Skipped files with no extractable text: "
                                 + ", ".join(skipped_files)
                             )
                 except Exception as exc:
-                    st.error(f"Failed to index PDFs: {exc}")
+                    st.error(f"Failed to index files: {exc}")
 
         if index_exists():
             st.success("FAISS index is ready (`faiss_index/`).")
         else:
-            st.info("No index yet. Upload PDFs and click **Process & Index PDFs**.")
+            st.info("No index yet. Upload files and click **Process & Index Files**.")
 
         st.divider()
         st.header("Settings")
@@ -249,6 +316,35 @@ def main() -> None:
         )
 
         st.divider()
+        st.header("Actions")
+        if st.button(
+            "Summarize Document",
+            use_container_width=True,
+            disabled=not index_exists(),
+        ):
+            with st.spinner("Generating 5-bullet summary..."):
+                try:
+                    summary = summarize_documents(api_key, model_name, temperature)
+                    st.session_state.messages.append(
+                        {"role": "user", "content": "Give me a summary of the uploaded documents."}
+                    )
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": summary, "sources": []}
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Summary error: {exc}")
+
+        if st.session_state.messages:
+            transcript = format_chat_export(st.session_state.messages)
+            st.download_button(
+                label="Download Chat (.txt)",
+                data=io.BytesIO(transcript.encode("utf-8")),
+                file_name="rag_chat_history.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+
         col1, col2 = st.columns(2)
         with col1:
             if st.button("Clear Chat", use_container_width=True):
@@ -267,12 +363,13 @@ def main() -> None:
             if message["role"] == "assistant" and message.get("sources"):
                 render_sources(message["sources"])
 
-    prompt = st.chat_input("Ask a question about your PDF documents...")
+    prompt = st.chat_input("Ask a question or follow-up about your documents...")
     if prompt:
         if not index_exists():
-            st.warning("Please upload and process at least one PDF first.")
+            st.warning("Please upload and process at least one file first.")
             st.stop()
 
+        prior_history = build_chat_history(st.session_state.messages)
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
@@ -286,6 +383,7 @@ def main() -> None:
                         model_name=model_name,
                         top_k=top_k,
                         temperature=temperature,
+                        chat_history=prior_history,
                     )
                     sources = [
                         {
