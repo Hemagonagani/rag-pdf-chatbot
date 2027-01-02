@@ -1,5 +1,5 @@
 # Multimodal Smart Document Q&A Chatbot (RAG)
-
+![App Demo](Screenshot%20(202).png)
 An end-to-end **Multimodal Retrieval-Augmented Generation (RAG)** assistant built with **Python, LangChain, Google Gemini, FAISS + BM25 Hybrid Search, and Streamlit**. Upload documents or paste links, ask questions by **text or voice**, and receive grounded answers with **source citations** and **audio playback** in multiple languages.
 
 ## Key Features
