@@ -8,3 +8,7 @@ google-genai>=1.0.0
 faiss-cpu
 pypdf
 python-dotenv
+gTTS
+rank_bm25
+youtube-transcript-api
+beautifulsoup4
